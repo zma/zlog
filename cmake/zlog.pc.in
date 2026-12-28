@@ -1,0 +1,11 @@
+prefix=${pcfiledir}/@ZLOG_PC_PREFIX_REL@
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: @PROJECT_NAME@
+Description: @PROJECT_DESCRIPTION@
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lzlog
+Libs.private: @CMAKE_THREAD_LIBS_INIT@
+Cflags: -I${includedir}

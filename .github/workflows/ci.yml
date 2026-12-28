@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.os }}, ${{ matrix.cc }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cc: gcc
+            sanitizers: true
+          - os: ubuntu-latest
+            cc: clang
+            sanitizers: true
+          - os: macos-latest
+            cc: clang
+            sanitizers: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure and build (CMake)
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DZLOG_BUILD_TESTS=ON -DZLOG_BUILD_EXAMPLES=ON
+          cmake --build build
+
+      - name: Run tests (CMake / CTest)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Configure and test shared & disabled builds (CMake)
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          cmake -B build-shared -DBUILD_SHARED_LIBS=ON -DZLOG_ENABLE_DEBUG=ON -DZLOG_BUILD_TESTS=ON
+          cmake --build build-shared
+          ctest --test-dir build-shared --output-on-failure
+          cmake -B build-disabled -DZLOG_DISABLE_LOG=ON -DZLOG_BUILD_TESTS=ON
+          cmake --build build-disabled
+          ctest --test-dir build-disabled --output-on-failure
+
+      - name: Configure and test with ASan & UBSan
+        if: matrix.sanitizers
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          cmake -B build-san \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DZLOG_BUILD_TESTS=ON \
+            -DZLOG_BUILD_EXAMPLES=OFF
+          cmake --build build-san
+          ctest --test-dir build-san --output-on-failure
+
+      - name: Verify CMake install & find_package consumer
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          cmake --install build --prefix "${PWD}/install-prefix"
+          mkdir -p consumer
+          cat <<'EOF' > consumer/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.14)
+          project(zlog_consumer LANGUAGES C)
+          find_package(zlog REQUIRED)
+          add_executable(app main.c)
+          target_link_libraries(app PRIVATE zlog::zlog)
+          EOF
+          cat <<'EOF' > consumer/main.c
+          #include "zlog.h"
+          int main(void) {
+              zlog_init_stdout();
+              zlogf(ZLOG_INFO_LOG_MSG, "consumer ok\n");
+              zlog_finish();
+              return 0;
+          }
+          EOF
+          cmake -S consumer -B consumer/build -DCMAKE_PREFIX_PATH="${PWD}/install-prefix"
+          cmake --build consumer/build
+          ./consumer/build/app
+
+      - name: Build and test (Makefile)
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          make clean
+          make info
+          make debug
+          make test
+          make clean
