@@ -118,6 +118,9 @@ void zlog_time(int msg_level, char const *filename, int line, char const *fmt, .
 /**
  * Return the path passed to zlog_init(), or NULL if logging to stdout/stderr,
  * uninitialized, finished, or compiled with ZLOG_DISABLE_LOG.
+ *
+ * The returned pointer borrows internal storage and remains valid only until
+ * the next call to zlog_init* or zlog_finish().
  */
 const char *zlog_get_log_file_name(void);
 

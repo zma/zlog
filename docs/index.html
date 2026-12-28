@@ -313,7 +313,7 @@ target_link_libraries(my_app PRIVATE zlog::zlog)</code></pre>
               <td><code>ZLOG_DISABLE_LOG</code></td>
               <td><em>undefined</em></td>
               <td>&mdash;</td>
-              <td>Compiles out all logging calls; <code>zlog_get_log_file_name()</code> returns <code>NULL</code>.</td>
+              <td>Compiles out all logging, buffer allocation, file I/O, and flush thread creation; <code>zlog_get_log_file_name()</code> returns <code>NULL</code>.</td>
             </tr>
           </tbody>
         </table>
@@ -414,8 +414,9 @@ target_link_libraries(my_app PRIVATE zlog::zlog)</code></pre>
           <h3><code>zlog_get_log_file_name</code></h3>
           <pre><code>const char *zlog_get_log_file_name(void);</code></pre>
           <p>
-            Returns the file path configured via <code>zlog_init()</code>, or <code>NULL</code> when logging to
+            Returns a borrowed pointer to the file path configured via <code>zlog_init()</code>, or <code>NULL</code> when logging to
             <code>stdout</code>/<code>stderr</code>, uninitialized, finished, or compiled with <code>ZLOG_DISABLE_LOG</code>.
+            The pointer remains valid only until the next <code>zlog_init*()</code> or <code>zlog_finish()</code> call.
           </p>
         </div>
       </section>
@@ -438,11 +439,11 @@ target_link_libraries(my_app PRIVATE zlog::zlog)</code></pre>
       <section id="thread-safety">
         <h2>Thread Safety &amp; Guarantees</h2>
         <ul>
-          <li>All public API calls synchronize access via an internal <code>pthread_mutex_t</code>.</li>
+          <li>All public API calls synchronize access via internal <code>pthread_mutex_t</code> locks.</li>
           <li>Timestamps use thread-safe <code>clock_gettime()</code> and <code>localtime_r()</code> on stack-local storage.</li>
-          <li>Elapsed flush intervals use <code>CLOCK_MONOTONIC</code>, avoiding stalls during system clock jumps.</li>
+          <li>Elapsed flush intervals use <code>CLOCK_MONOTONIC</code> (and monotonic condvar waits where supported, e.g. Linux; macOS uses bounded <code>CLOCK_REALTIME</code> waits with monotonic elapsed checks).</li>
           <li>Every formatted entry is strictly bounded to <code>ZLOG_BUFFER_STR_MAX_LEN</code> bytes and NUL-terminated.</li>
-          <li>Do not invoke <code>zlog</code> functions inside async signal handlers.</li>
+          <li>Do not invoke <code>zlog</code> functions inside async signal handlers, and call <code>zlog_finish()</code> before <code>fork()</code>.</li>
         </ul>
       </section>
 
@@ -455,7 +456,8 @@ int main(void) {
     zlog_init("/tmp/service.log");
     zlog_init_flush_thread_with_interval(10);
 
-    zlogf_time(ZLOG_INFO_LOG_MSG, "Logging to %s\n", zlog_get_log_file_name());
+    const char *log_path = zlog_get_log_file_name();
+    zlogf_time(ZLOG_INFO_LOG_MSG, "Logging to %s\n", log_path ? log_path : "(none)");
     zlog(ZLOG_INFO_LOG_MSG, ZLOG_LOC, "Service initialized\n");
     zlog_time(ZLOG_DEBUG_LOG_MSG, ZLOG_LOC, "Debug mode active\n");
 

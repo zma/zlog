@@ -50,7 +50,7 @@ Defined in [`zlog-config.h`](../zlog-config.h). Every macro is guarded by `#ifnd
 | `ZLOG_SLEEP_TIME_SEC` | `10` | `> 0` | Maximum wake interval (in seconds) used by the background flush thread to check buffer utilization. |
 | `ZLOG_BUFFER_FLUSH_SIZE` | `80%` of `ZLOG_BUFFER_SIZE` | `>= 0` | Entry count threshold at which the background flush thread flushes early. |
 | `ZLOG_FORCE_FLUSH_BUFFER` | *(undefined)* | — | When defined, flushes immediately after every log call. Useful for debugging crashes; reduces throughput. |
-| `ZLOG_DISABLE_LOG` | *(undefined)* | — | When defined, all logging functions become no-ops and `zlog_get_log_file_name()` returns `NULL`. |
+| `ZLOG_DISABLE_LOG` | *(undefined)* | — | When defined, all `zlog` functions become no-ops (no buffer allocated, no files opened, no flush thread spawned) and `zlog_get_log_file_name()` returns `NULL`. |
 
 ---
 
@@ -175,10 +175,12 @@ Buffers a `printf`-formatted log entry prefixed with both timestamp and source l
 const char *zlog_get_log_file_name(void);
 ```
 
-Returns the log file path passed to `zlog_init()`, or `NULL` if:
+Returns a borrowed pointer to the log file path passed to `zlog_init()`, or `NULL` if:
 - logging to `stdout` or `stderr`,
 - `zlog` is uninitialized or `zlog_finish()` has been called, or
 - compiled with `ZLOG_DISABLE_LOG`.
+
+**Lifetime note**: The returned pointer remains valid only until the next `zlog_init*()` or `zlog_finish()` call. Do not dereference it concurrently with re-initialization or shutdown; copy the string if you need to retain it across lifecycle changes.
 
 ---
 
@@ -208,11 +210,11 @@ Note: `zlog` does not automatically append a trailing newline (`\n`); include `\
 
 ## Thread Safety & Behavior
 
-- **Thread safety**: All public functions serialize access to the internal ring/slot buffer, output stream, and flush thread state via an internal `pthread_mutex_t`. Timestamps are formatted using thread-safe `clock_gettime()` and `localtime_r()`.
+- **Thread safety**: All public functions serialize access to the internal in-memory slot buffer, output stream, and flush thread state via internal `pthread_mutex_t` locks. Timestamps are formatted using thread-safe `clock_gettime()` and `localtime_r()`.
 - **Bounded line length**: Each entry is strictly bounded to `ZLOG_BUFFER_STR_MAX_LEN` bytes (including prefix and NUL terminator). Messages exceeding this limit are safely truncated without overflowing adjacent buffer slots.
 - **Automatic flushing**: When the buffer reaches `ZLOG_BUFFER_SIZE` entries, the next logging call automatically flushes the buffer before storing the new entry.
-- **Monotonic flush intervals**: The background flush thread measures elapsed time with `CLOCK_MONOTONIC`, so wall-clock jumps (e.g., NTP adjustments) do not stall periodic flushing.
-- **Signal safety**: Because `zlog` acquires a `pthread_mutex_t` and calls stdio functions, do not call `zlog` functions from asynchronous signal handlers.
+- **Monotonic flush intervals**: The background flush thread measures elapsed time with `CLOCK_MONOTONIC` and uses `CLOCK_MONOTONIC` for `pthread_cond_timedwait` on platforms supporting `pthread_condattr_setclock` (e.g. Linux). On platforms without monotonic condvars (such as macOS), each bounded wake interval falls back to `CLOCK_REALTIME` while elapsed interval checks still use `CLOCK_MONOTONIC`.
+- **Signal and `fork()` safety**: Because `zlog` acquires `pthread_mutex_t` locks and calls stdio functions, do not call `zlog` functions from asynchronous signal handlers. If your process uses `fork()`, call `zlog_finish()` before forking or re-initialize only in the child after `exec()`.
 - **Error handling**: File open, allocation, or thread creation failures report diagnostics to `stderr` using thread-safe `strerror_r()` without aborting the process.
 
 ---
@@ -227,7 +229,8 @@ int main(void) {
     zlog_init("/tmp/service.log");
     zlog_init_flush_thread_with_interval(10);
 
-    zlogf_time(ZLOG_INFO_LOG_MSG, "Logging to %s\n", zlog_get_log_file_name());
+    const char *log_path = zlog_get_log_file_name();
+    zlogf_time(ZLOG_INFO_LOG_MSG, "Logging to %s\n", log_path ? log_path : "(none)");
     zlog(ZLOG_INFO_LOG_MSG, ZLOG_LOC, "Worker pool initialized (%d threads)\n", 4);
     zlog_time(ZLOG_DEBUG_LOG_MSG, ZLOG_LOC, "Verbose trace enabled\n");
 

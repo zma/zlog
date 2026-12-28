@@ -41,6 +41,17 @@ jobs:
       - name: Run tests (CMake / CTest)
         run: ctest --test-dir build --output-on-failure
 
+      - name: Configure and test shared & disabled builds (CMake)
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          cmake -B build-shared -DBUILD_SHARED_LIBS=ON -DZLOG_ENABLE_DEBUG=ON -DZLOG_BUILD_TESTS=ON
+          cmake --build build-shared
+          ctest --test-dir build-shared --output-on-failure
+          cmake -B build-disabled -DZLOG_DISABLE_LOG=ON -DZLOG_BUILD_TESTS=ON
+          cmake --build build-disabled
+          ctest --test-dir build-disabled --output-on-failure
+
       - name: Configure and test with ASan & UBSan
         if: matrix.sanitizers
         env:

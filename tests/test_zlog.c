@@ -42,8 +42,12 @@ static char *read_entire_file(const char *path)
 
 static void make_temp_path(char *buf, size_t len, const char *tag)
 {
-    snprintf(buf, len, "/tmp/zlog_test_%s_%ld.log", tag, (long)getpid());
-    unlink(buf);
+    int fd;
+
+    snprintf(buf, len, "/tmp/zlog_test_%s_XXXXXX", tag);
+    fd = mkstemp(buf);
+    TEST_ASSERT(fd >= 0);
+    close(fd);
 }
 
 static void test_basic_file_logging(void)
@@ -263,6 +267,39 @@ static void test_multithreaded_and_flush_thread(void)
     unlink(path);
 }
 
+static void *lifecycle_racer(void *arg)
+{
+    int i;
+    int id = *(int *)arg;
+
+    for (i = 0; i < 20; i++) {
+        if ((id & 1) == 0) {
+            zlog_init_flush_thread_with_interval(1);
+        } else {
+            zlog_finish();
+        }
+    }
+    return NULL;
+}
+
+static void test_concurrent_lifecycle(void)
+{
+    enum { NUM_RACERS = 4 };
+    pthread_t threads[NUM_RACERS];
+    int ids[NUM_RACERS];
+    int i;
+
+    zlog_init_stdout();
+    for (i = 0; i < NUM_RACERS; i++) {
+        ids[i] = i;
+        TEST_ASSERT(pthread_create(&threads[i], NULL, lifecycle_racer, &ids[i]) == 0);
+    }
+    for (i = 0; i < NUM_RACERS; i++) {
+        TEST_ASSERT(pthread_join(threads[i], NULL) == 0);
+    }
+    zlog_finish();
+}
+
 int main(void)
 {
     test_basic_file_logging();
@@ -271,6 +308,7 @@ int main(void)
     test_stdout_stderr_not_closed();
     test_reinit_no_leak();
     test_multithreaded_and_flush_thread();
+    test_concurrent_lifecycle();
 
     printf("All zlog tests passed!\n");
     return 0;

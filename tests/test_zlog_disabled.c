@@ -1,3 +1,7 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -14,15 +18,20 @@
 
 int main(void)
 {
-    char path[256];
+    char tmpl[] = "/tmp/zlog_test_disabled_XXXXXX";
+    int fd = mkstemp(tmpl);
     FILE *fp;
-    long sz;
 
-    snprintf(path, sizeof(path), "/tmp/zlog_test_disabled_%ld.log", (long)getpid());
-    unlink(path);
+    TEST_ASSERT(fd >= 0);
+    close(fd);
+    /* Remove the file so we can verify zlog_init() does NOT recreate it */
+    TEST_ASSERT(unlink(tmpl) == 0);
 
-    zlog_init(path);
+    zlog_init(tmpl);
     TEST_ASSERT(zlog_get_log_file_name() == NULL);
+
+    /* Flush thread init & finish must be safe no-ops in disabled mode */
+    zlog_init_flush_thread_with_interval(1);
 
     zlogf(ZLOG_INFO_LOG_MSG, "should not be logged\n");
     zlogf_time(ZLOG_INFO_LOG_MSG, "should not be logged\n");
@@ -31,13 +40,9 @@ int main(void)
     zlog_flush_buffer();
     zlog_finish();
 
-    fp = fopen(path, "rb");
-    TEST_ASSERT(fp != NULL);
-    TEST_ASSERT(fseek(fp, 0, SEEK_END) == 0);
-    sz = ftell(fp);
-    TEST_ASSERT(sz == 0);
-    fclose(fp);
-    unlink(path);
+    /* Verify no log file was created on disk */
+    fp = fopen(tmpl, "rb");
+    TEST_ASSERT(fp == NULL);
 
     printf("All zlog disabled-mode tests passed!\n");
     return 0;

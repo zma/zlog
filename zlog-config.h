@@ -1,7 +1,7 @@
 #ifndef ZLOG_CONFIG_H_
 #define ZLOG_CONFIG_H_
 
-/* Define ZLOG_DISABLE_LOG to compile out all logging calls. */
+/* Define ZLOG_DISABLE_LOG to compile out all logging and buffer allocation. */
 /* #define ZLOG_DISABLE_LOG 1 */
 
 #ifndef ZLOG_BUFFER_STR_MAX_LEN
@@ -48,6 +48,10 @@
 
 #if ZLOG_BUFFER_SIZE <= 0
 #error "ZLOG_BUFFER_SIZE must be greater than 0"
+#endif
+
+#if ZLOG_BUFFER_FLUSH_SIZE < 0
+#error "ZLOG_BUFFER_FLUSH_SIZE must be greater than or equal to 0"
 #endif
 
 #if ZLOG_BUFFER_TIME_STR_MAX_LEN <= 1 || ZLOG_BUFFER_TIME_STR_MAX_LEN >= ZLOG_BUFFER_STR_MAX_LEN
