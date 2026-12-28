@@ -1,33 +1,43 @@
 /*
- * Zlog utility
- * By: Eric Ma https://www.ericzma.com
- * Released under Unlicense
+ * zlog - a lightweight, low-latency in-memory C logging library
+ * https://github.com/zma/zlog
+ * Released under The Unlicense (public domain)
  */
 
-#include <stdio.h>
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
-#include <sys/types.h>
-#include <unistd.h>
-#include <sys/time.h>
 #include <string.h>
 #include <time.h>
-#include <pthread.h>
-#include <errno.h>
+#include <unistd.h>
 
 #include "zlog-config.h"
 #include "zlog.h"
 
-// --------------------------------------------------------------
-// zlog utilities
-FILE* zlog_fout = NULL;
-const char* zlog_file_log_name = NULL;
+/* -------------------------------------------------------------- */
+/* zlog internal state */
 
-char _zlog_buffer[ZLOG_BUFFER_SIZE][ZLOG_BUFFER_STR_MAX_LEN];
-int _zlog_buffer_size = 0;
+FILE *zlog_fout = NULL;
+const char *zlog_file_log_name = NULL;
 
-pthread_mutex_t _zlog_buffer_mutex = PTHREAD_MUTEX_INITIALIZER;
-// --------------------------------------------------------------
+static char _zlog_buffer[ZLOG_BUFFER_SIZE][ZLOG_BUFFER_STR_MAX_LEN];
+static size_t _zlog_buffer_size = 0;
+
+static pthread_mutex_t _zlog_buffer_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t _zlog_flush_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t _zlog_flush_thread;
+static int _zlog_flush_thread_running = 0;
+static int _zlog_flush_thread_stop = 0;
+static int _zlog_flush_interval_sec = ZLOG_FLUSH_INTERVAL_SEC;
+
+/* -------------------------------------------------------------- */
 
 static inline void _zlog_buffer_lock(void)
 {
@@ -39,30 +49,78 @@ static inline void _zlog_buffer_unlock(void)
     pthread_mutex_unlock(&_zlog_buffer_mutex);
 }
 
+static void _zlog_strerror(int errnum, char *buf, size_t buflen)
+{
+    if (buflen == 0) {
+        return;
+    }
+    buf[0] = '\0';
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    {
+        const char *msg = strerror_r(errnum, buf, buflen);
+        if (msg && msg != buf) {
+            snprintf(buf, buflen, "%s", msg);
+        }
+    }
+#else
+    if (strerror_r(errnum, buf, buflen) != 0) {
+        snprintf(buf, buflen, "Unknown error %d", errnum);
+    }
+#endif
+    buf[buflen - 1] = '\0';
+}
+
+/* Error reporting */
+static inline void print_error(const char *function_name, const char *error_msg)
+{
+    fprintf(stderr, "Error in function %s: %s\n", function_name, error_msg);
+}
+
 static void _zlog_flush_buffer(void)
 {
-    int i = 0;
+    size_t i;
+
+    if (!zlog_fout) {
+        _zlog_buffer_size = 0;
+        return;
+    }
+
     for (i = 0; i < _zlog_buffer_size; i++) {
-        fprintf(zlog_fout, "%s", _zlog_buffer[i]);
+        fputs(_zlog_buffer[i], zlog_fout);
     }
     fflush(zlog_fout);
     _zlog_buffer_size = 0;
 }
 
-// first zlog_get_buffer, write to @return
-// then zlog_finish_buffer
-//
-// zlog_get_buffer may flush the buffer, which require I/O ops
-static inline char* zlog_get_buffer(void)
+static void _zlog_close_output_locked(void)
+{
+    if (zlog_fout != NULL && zlog_fout != stdout && zlog_fout != stderr) {
+        fclose(zlog_fout);
+    }
+    zlog_fout = NULL;
+
+    if (zlog_file_log_name != NULL) {
+        free((void *)zlog_file_log_name);
+        zlog_file_log_name = NULL;
+    }
+}
+
+#ifndef ZLOG_DISABLE_LOG
+/*
+ * Acquire the next buffer slot under lock.
+ * First call zlog_get_buffer(), write to the returned slot,
+ * then call zlog_finish_buffer().
+ *
+ * zlog_get_buffer() may flush the buffer when full, requiring I/O.
+ */
+static inline char *zlog_get_buffer(void)
 {
     _zlog_buffer_lock();
-    if (_zlog_buffer_size == ZLOG_BUFFER_SIZE) {
+    if (_zlog_buffer_size >= ZLOG_BUFFER_SIZE) {
         _zlog_flush_buffer();
     }
 
-    // allocate buffer
-    _zlog_buffer_size++;
-    return _zlog_buffer[_zlog_buffer_size-1];
+    return _zlog_buffer[_zlog_buffer_size++];
 }
 
 static inline void zlog_finish_buffer(void)
@@ -73,67 +131,165 @@ static inline void zlog_finish_buffer(void)
     _zlog_buffer_unlock();
 }
 
-// Error reporting
-static inline void print_error(const char *function_name, char *error_msg){
-    fprintf(stderr, "Error in function %s: %s\n", function_name, error_msg);
+static void _zlog_get_time(char *timebuf, size_t timebuf_len, long *usec_out)
+{
+    struct timespec ts;
+    struct tm tm_buf;
+
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        ts.tv_sec = 0;
+        ts.tv_nsec = 0;
+    }
+    *usec_out = ts.tv_nsec / 1000L;
+
+    if (localtime_r(&ts.tv_sec, &tm_buf) != NULL) {
+        snprintf(timebuf, timebuf_len, "%02d:%02d:%02d",
+                 tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+    } else {
+        snprintf(timebuf, timebuf_len, "00:00:00");
+    }
 }
 
-// --------------------------------------------------------------
+static void _zlog_append_vfmt(char *buffer, size_t offset, char const *fmt, va_list va)
+    ZLOG_PRINTF_ATTR(3, 0);
 
-void zlog_init(char const* log_file)
+static void _zlog_append_vfmt(char *buffer, size_t offset, char const *fmt, va_list va)
 {
-    zlog_file_log_name = strdup(log_file);
-
-    zlog_fout = fopen(log_file, "a+");
-
-    if(!zlog_fout){
-        print_error(__func__, strerror(errno));
+    if (offset < ZLOG_BUFFER_STR_MAX_LEN - 1) {
+        int written = vsnprintf(buffer + offset, ZLOG_BUFFER_STR_MAX_LEN - offset, fmt, va);
+        if (written < 0) {
+            buffer[offset] = '\0';
+        }
     }
+    buffer[ZLOG_BUFFER_STR_MAX_LEN - 1] = '\0';
+}
+
+static size_t _zlog_prefix_offset(char *buffer, int prefix_len)
+{
+    if (prefix_len < 0) {
+        buffer[0] = '\0';
+        return 0;
+    }
+    if ((size_t)prefix_len >= ZLOG_BUFFER_STR_MAX_LEN) {
+        return ZLOG_BUFFER_STR_MAX_LEN - 1;
+    }
+    return (size_t)prefix_len;
+}
+#endif /* !ZLOG_DISABLE_LOG */
+
+/* -------------------------------------------------------------- */
+
+void zlog_init(char const *log_file)
+{
+    int fd;
+    FILE *fp;
+    char *name_copy;
+    char errbuf[128];
+
+    if (!log_file || log_file[0] == '\0') {
+        print_error(__func__, "log_file must be a non-empty path");
+        return;
+    }
+
+    name_copy = strdup(log_file);
+    if (!name_copy) {
+        _zlog_strerror(errno, errbuf, sizeof(errbuf));
+        print_error(__func__, errbuf);
+        return;
+    }
+
+    fd = open(log_file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        _zlog_strerror(errno, errbuf, sizeof(errbuf));
+        print_error(__func__, errbuf);
+        free(name_copy);
+        return;
+    }
+
+    fp = fdopen(fd, "a");
+    if (!fp) {
+        _zlog_strerror(errno, errbuf, sizeof(errbuf));
+        print_error(__func__, errbuf);
+        close(fd);
+        free(name_copy);
+        return;
+    }
+
+    _zlog_buffer_lock();
+    _zlog_flush_buffer();
+    _zlog_close_output_locked();
+    zlog_fout = fp;
+    zlog_file_log_name = name_copy;
+    _zlog_buffer_unlock();
 }
 
 void zlog_init_stdout(void)
 {
+    _zlog_buffer_lock();
+    _zlog_flush_buffer();
+    _zlog_close_output_locked();
     zlog_fout = stdout;
+    _zlog_buffer_unlock();
 }
 
 void zlog_init_stderr(void)
 {
+    _zlog_buffer_lock();
+    _zlog_flush_buffer();
+    _zlog_close_output_locked();
     zlog_fout = stderr;
+    _zlog_buffer_unlock();
 }
 
-static void* zlog_buffer_flush_thread(void* interval_sec)
+static void *zlog_buffer_flush_thread(void *arg)
 {
-    struct timeval tv;
-    time_t lasttime;
-    time_t curtime;
-    int flush_interval = *(int*)interval_sec;
-    free(interval_sec);
-    int sleep_time_sec = ZLOG_SLEEP_TIME_SEC > flush_interval ? flush_interval : ZLOG_SLEEP_TIME_SEC;
+    struct timespec last_flush_ts;
+    struct timespec now_ts;
+    struct timespec wait_ts;
+    int interval;
+    int sleep_time_sec;
 
-    gettimeofday(&tv, NULL);
+    (void)arg;
 
-    lasttime = tv.tv_sec;
+    if (clock_gettime(CLOCK_MONOTONIC, &last_flush_ts) != 0) {
+        last_flush_ts.tv_sec = 0;
+        last_flush_ts.tv_nsec = 0;
+    }
 
-    do {
-        sleep(sleep_time_sec);
-        gettimeofday(&tv, NULL);
-        curtime = tv.tv_sec;
-        if ( (curtime - lasttime) >= flush_interval ) {
-            // ZLOG_LOG_LEVEL is used to make the buffer flushing
-            // seamlessly for the users. It does not matter what level
-            // the messages are at this point because, if they do
-            // not meet message level requirement, that wouldn't
-            // have been buffered in the first place.
-            zlog_flush_buffer();
-            lasttime = curtime;
-        } else {
-            _zlog_buffer_lock();
-            if (_zlog_buffer_size >= ZLOG_BUFFER_FLUSH_SIZE ) {
-                _zlog_flush_buffer();
-            }
-            _zlog_buffer_unlock();
+    _zlog_buffer_lock();
+    while (!_zlog_flush_thread_stop) {
+        interval = _zlog_flush_interval_sec;
+        sleep_time_sec = (ZLOG_SLEEP_TIME_SEC > interval) ? interval : ZLOG_SLEEP_TIME_SEC;
+        if (sleep_time_sec < 1) {
+            sleep_time_sec = 1;
         }
-    } while (1);
+
+        if (clock_gettime(CLOCK_REALTIME, &wait_ts) == 0) {
+            wait_ts.tv_sec += sleep_time_sec;
+            pthread_cond_timedwait(&_zlog_flush_cond, &_zlog_buffer_mutex, &wait_ts);
+        } else {
+            _zlog_buffer_unlock();
+            sleep((unsigned int)sleep_time_sec);
+            _zlog_buffer_lock();
+        }
+
+        if (_zlog_flush_thread_stop) {
+            break;
+        }
+
+        if (clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0 &&
+            (now_ts.tv_sec - last_flush_ts.tv_sec) >= _zlog_flush_interval_sec) {
+            _zlog_flush_buffer();
+            last_flush_ts = now_ts;
+        } else if (_zlog_buffer_size >= ZLOG_BUFFER_FLUSH_SIZE) {
+            _zlog_flush_buffer();
+            if (clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0) {
+                last_flush_ts = now_ts;
+            }
+        }
+    }
+    _zlog_buffer_unlock();
+
     return NULL;
 }
 
@@ -144,10 +300,36 @@ void zlog_init_flush_thread(void)
 
 void zlog_init_flush_thread_with_interval(int interval_sec)
 {
-    pthread_t thr;
-    int* interval = (int*)malloc(sizeof(int));
-    *interval = interval_sec;
-    pthread_create(&thr, NULL, zlog_buffer_flush_thread, (void*)interval);
+    int rc;
+    char errbuf[128];
+
+    if (interval_sec <= 0) {
+        print_error(__func__, "interval_sec must be greater than 0");
+        return;
+    }
+
+    _zlog_buffer_lock();
+    if (_zlog_flush_thread_running) {
+        _zlog_flush_interval_sec = interval_sec;
+        pthread_cond_signal(&_zlog_flush_cond);
+        _zlog_buffer_unlock();
+        return;
+    }
+
+    _zlog_flush_interval_sec = interval_sec;
+    _zlog_flush_thread_stop = 0;
+
+    rc = pthread_create(&_zlog_flush_thread, NULL, zlog_buffer_flush_thread, NULL);
+    if (rc != 0) {
+        _zlog_buffer_unlock();
+        _zlog_strerror(rc, errbuf, sizeof(errbuf));
+        print_error(__func__, errbuf);
+        return;
+    }
+
+    _zlog_flush_thread_running = 1;
+    _zlog_buffer_unlock();
+
     zlogf_time(ZLOG_LOG_LEVEL, "Flush thread is created.\n");
 }
 
@@ -160,120 +342,171 @@ void zlog_flush_buffer(void)
 
 void zlog_finish(void)
 {
-    zlog_flush_buffer();
-    if (zlog_fout != stdout || zlog_fout != stderr) {
-        fclose(zlog_fout);
-        zlog_fout = stdout;
+    pthread_t thr;
+    int should_join = 0;
+
+    _zlog_buffer_lock();
+    if (_zlog_flush_thread_running) {
+        _zlog_flush_thread_stop = 1;
+        pthread_cond_signal(&_zlog_flush_cond);
+        thr = _zlog_flush_thread;
+        _zlog_flush_thread_running = 0;
+        should_join = 1;
+    }
+    _zlog_buffer_unlock();
+
+    if (should_join) {
+        pthread_join(thr, NULL);
     }
 
+    _zlog_buffer_lock();
+    _zlog_flush_buffer();
+    _zlog_close_output_locked();
+    _zlog_buffer_unlock();
 }
 
-inline void zlogf(int msg_level, char const * fmt, ...)
+void zlogf(int msg_level, char const *fmt, ...)
 {
 #ifdef ZLOG_DISABLE_LOG
-    return ;
-#endif
-    if(msg_level <= ZLOG_LOG_LEVEL){
+    (void)msg_level;
+    (void)fmt;
+    return;
+#else
+    if (!fmt) {
+        return;
+    }
+
+    if (msg_level <= ZLOG_LOG_LEVEL) {
         va_list va;
-        char* buffer = NULL;
+        char *buffer = zlog_get_buffer();
 
         va_start(va, fmt);
-        buffer = zlog_get_buffer();
-
-        vsnprintf(buffer, ZLOG_BUFFER_STR_MAX_LEN, fmt, va);
-        zlog_finish_buffer();
+        _zlog_append_vfmt(buffer, 0, fmt, va);
         va_end(va);
+
+        zlog_finish_buffer();
     }
+#endif
 }
 
-void zlogf_time(int msg_level, char const * fmt, ...)
+void zlogf_time(int msg_level, char const *fmt, ...)
 {
 #ifdef ZLOG_DISABLE_LOG
-    return ;
-#endif
+    (void)msg_level;
+    (void)fmt;
+    return;
+#else
+    if (!fmt) {
+        return;
+    }
 
-    if(msg_level <= ZLOG_LOG_LEVEL){
+    if (msg_level <= ZLOG_LOG_LEVEL) {
         char timebuf[ZLOG_BUFFER_TIME_STR_MAX_LEN];
-        struct timeval tv;
-        //time_t curtime;
-        char* buffer = NULL;
-
-        // time_t ltime;
-        // ltime = time(NULL);
-
+        long usec;
+        char *buffer;
+        int prefix_len;
+        size_t offset;
         va_list va;
 
-        gettimeofday(&tv, NULL);
-        //curtime=tv.tv_sec;
-        struct tm *tm_struct = localtime(&tv.tv_sec);
-        snprintf(timebuf, ZLOG_BUFFER_TIME_STR_MAX_LEN, "%d:%02d:%d", tm_struct->tm_hour, tm_struct->tm_min, tm_struct->tm_sec);
+        _zlog_get_time(timebuf, sizeof(timebuf), &usec);
+
         buffer = zlog_get_buffer();
-        snprintf(buffer, ZLOG_BUFFER_STR_MAX_LEN, "[%s.%06lds] ", timebuf, tv.tv_usec);
-        buffer += strlen(timebuf) + 11; // space for time
+        prefix_len = snprintf(buffer, ZLOG_BUFFER_STR_MAX_LEN, "[%s.%06lds] ", timebuf, usec);
+        offset = _zlog_prefix_offset(buffer, prefix_len);
 
         va_start(va, fmt);
-        vsnprintf(buffer, ZLOG_BUFFER_STR_MAX_LEN, fmt, va);
-        zlog_finish_buffer();
+        _zlog_append_vfmt(buffer, offset, fmt, va);
         va_end(va);
+
+        zlog_finish_buffer();
     }
+#endif
 }
 
-void zlog_time(int msg_level, char* filename, int line, char const * fmt, ...)
+void zlog_time(int msg_level, char const *filename, int line, char const *fmt, ...)
 {
 #ifdef ZLOG_DISABLE_LOG
-    return ;
-#endif
-    if(msg_level <= ZLOG_LOG_LEVEL){
-        static char timebuf[ZLOG_BUFFER_TIME_STR_MAX_LEN];
-        struct timeval tv;
-        time_t curtime;
-        char* buffer = NULL;
+    (void)msg_level;
+    (void)filename;
+    (void)line;
+    (void)fmt;
+    return;
+#else
+    if (!fmt) {
+        return;
+    }
 
+    if (msg_level <= ZLOG_LOG_LEVEL) {
+        char timebuf[ZLOG_BUFFER_TIME_STR_MAX_LEN];
+        long usec;
+        char *buffer;
+        const char *safe_filename = filename ? filename : "(unknown)";
+        int prefix_len;
+        size_t offset;
         va_list va;
 
-        gettimeofday(&tv, NULL);
-        curtime=tv.tv_sec;
-        struct tm *tm_struct = localtime(&tv.tv_sec);
-        snprintf(timebuf, ZLOG_BUFFER_TIME_STR_MAX_LEN, "%ld", curtime);
-        snprintf(timebuf, ZLOG_BUFFER_TIME_STR_MAX_LEN, "%d:%02d:%d", tm_struct->tm_hour, tm_struct->tm_min, tm_struct->tm_sec);
+        _zlog_get_time(timebuf, sizeof(timebuf), &usec);
 
         buffer = zlog_get_buffer();
-        snprintf(buffer, ZLOG_BUFFER_STR_MAX_LEN, "[%s.%06lds] [@%s:%d] ", timebuf, tv.tv_usec, filename, line);
-        buffer += strlen(buffer); // print at most 5 digit of line
+        prefix_len = snprintf(buffer, ZLOG_BUFFER_STR_MAX_LEN,
+                              "[%s.%06lds] [@%s:%d] ", timebuf, usec, safe_filename, line);
+        offset = _zlog_prefix_offset(buffer, prefix_len);
 
         va_start(va, fmt);
-        vsnprintf(buffer, ZLOG_BUFFER_STR_MAX_LEN, fmt, va);
-        zlog_finish_buffer();
+        _zlog_append_vfmt(buffer, offset, fmt, va);
         va_end(va);
+
+        zlog_finish_buffer();
     }
+#endif
 }
 
-void zlog(int msg_level, char* filename, int line, char const * fmt, ...)
+void zlog(int msg_level, char const *filename, int line, char const *fmt, ...)
 {
 #ifdef ZLOG_DISABLE_LOG
-    return ;
-#endif
-    if(msg_level <= ZLOG_LOG_LEVEL){
-        char* buffer = NULL;
+    (void)msg_level;
+    (void)filename;
+    (void)line;
+    (void)fmt;
+    return;
+#else
+    if (!fmt) {
+        return;
+    }
+
+    if (msg_level <= ZLOG_LOG_LEVEL) {
+        char *buffer;
+        const char *safe_filename = filename ? filename : "(unknown)";
+        int prefix_len;
+        size_t offset;
         va_list va;
 
         buffer = zlog_get_buffer();
-        snprintf(buffer, ZLOG_BUFFER_STR_MAX_LEN, "[@%s:%d] ", filename, line);
-        buffer += strlen(buffer);
+        prefix_len = snprintf(buffer, ZLOG_BUFFER_STR_MAX_LEN,
+                              "[@%s:%d] ", safe_filename, line);
+        offset = _zlog_prefix_offset(buffer, prefix_len);
+
         va_start(va, fmt);
-
-        vsnprintf(buffer, ZLOG_BUFFER_STR_MAX_LEN, fmt, va);
-        zlog_finish_buffer();
+        _zlog_append_vfmt(buffer, offset, fmt, va);
         va_end(va);
+
+        zlog_finish_buffer();
     }
-}
-
-const char* zlog_get_log_file_name(void){
-#ifdef ZLOG_DISABLE_LOG
-    return ;
 #endif
-    return zlog_file_log_name;
 }
 
-// End zlog utilities
+const char *zlog_get_log_file_name(void)
+{
+#ifdef ZLOG_DISABLE_LOG
+    return NULL;
+#else
+    const char *name;
 
+    _zlog_buffer_lock();
+    name = zlog_file_log_name;
+    _zlog_buffer_unlock();
+    return name;
+#endif
+}
+
+/* End zlog utilities */

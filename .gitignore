@@ -1,0 +1,8 @@
+build/
+*.o
+*.a
+*.so
+*.dylib
+example
+test_zlog
+.DS_Store
