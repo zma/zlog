@@ -5,4 +5,5 @@ build/
 *.dylib
 example
 test_zlog
+bench_zlog
 .DS_Store
