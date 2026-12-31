@@ -2,7 +2,7 @@
 
 Empirical latency and throughput measurements for **zlog** across **Linux (`x86_64` KVM)** and **macOS (`arm64` Apple M3)**, each averaged over 3 consecutive `Release` runs. Every benchmark records aggregate throughput (`ops/sec` and `MB/sec`) and per-call latency percentiles (`mean`, `p50`, `p95`, `p99`, `p99.9`) using high-resolution monotonic timers (`CLOCK_MONOTONIC` on Linux/POSIX, `mach_absolute_time()` on macOS).
 
-> See also: [API Reference (Markdown)](API.md) · [API Documentation (HTML)](index.html)
+> See also: [API Reference (Markdown)](API.md)
 >
 > Jump to: [Cross-Platform Summary](#cross-platform-summary-macos-vs-linux) · [Linux (`x86_64` KVM) Report](#linux-x86_64-kvm-benchmark-report) · [macOS (Apple M3) Report](#macos-apple-m3-benchmark-report) · [Key Takeaways](#key-takeaways--performance-tuning) · [How to Reproduce](#how-to-reproduce)
 

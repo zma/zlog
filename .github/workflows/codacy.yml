@@ -20,10 +20,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Run Codacy Analysis CLI
-        uses: codacy/codacy-analysis-cli-action@d840f886c4bd4edc059706d09c6a1586111c540b
+        uses: codacy/codacy-analysis-cli-action@6f415a0d3790c227a9cff580098545188e0f4e5a
         with:
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
           verbose: true
@@ -32,7 +32,42 @@ jobs:
           gh-code-scanning-compat: true
           max-allowed-issues: 2147483647
 
+      - name: Normalize SARIF for GitHub Code Scanning
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq '
+            .runs |= (
+              (. // [])
+              | map(select(.tool.driver.name != null and (.tool.driver.name | length) > 0))
+              | group_by(.tool.driver.name | ascii_downcase | gsub("[^a-z0-9._-]+"; "-") | gsub("^-+|-+$"; ""))
+              | map(
+                  . as $group
+                  | .[0] as $first
+                  | ($first.tool.driver.name | ascii_downcase | gsub("[^a-z0-9._-]+"; "-") | gsub("^-+|-+$"; "")) as $slug
+                  | ([$group[] | .tool.driver.rules // [] | .[]] | unique_by(.id)) as $rules
+                  | ([$group[] | .results // [] | .[] | del(.ruleIndex)] | unique) as $results
+                  | ([$group[] | .artifacts // [] | .[]] | unique) as $artifacts
+                  | ([$group[] | .invocations // [] | .[] | if (.workingDirectory.uri? == "file:///codacy") then del(.workingDirectory) else . end]) as $invocations
+                  | $first
+                  | .tool.driver.rules = $rules
+                  | .results = $results
+                  | .automationDetails = { "id": ("codacy/" + $slug + "/") }
+                  | (if ($artifacts | length) > 0 then .artifacts = $artifacts else del(.artifacts) end)
+                  | (if ($invocations | length) > 0 then .invocations = $invocations else del(.invocations) end)
+                )
+            )
+          ' results.sarif > results-normalized.sarif
+
+          RUN_COUNT=$(jq '.runs | length' results-normalized.sarif)
+          echo "Normalized SARIF runs: ${RUN_COUNT}"
+          jq -r '.runs[] | "  - \(.tool.driver.name) [\(.automationDetails.id)]: \(.results | length) results"' results-normalized.sarif
+          if [ "${RUN_COUNT}" -eq 0 ]; then
+            echo "::error::Codacy Analysis CLI produced 0 SARIF runs."
+            exit 1
+          fi
+
       - name: Upload SARIF results file
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
-          sarif_file: results.sarif
+          sarif_file: results-normalized.sarif
