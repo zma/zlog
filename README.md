@@ -56,7 +56,7 @@ To include `ZLOG_DEBUG_LOG_MSG` entries, compile with `-DDEBUG`.
 
 - **API Reference (Markdown)**: [docs/API.md](docs/API.md)
 - **API Documentation Page (HTML)**: [docs/index.html](docs/index.html) (standalone, zero-dependency HTML page ready for local viewing or GitHub Pages)
-- **Performance Benchmark Report (HTML)**: [docs/benchmarks.html](docs/benchmarks.html) (macOS Apple M3 latency & throughput benchmarks with charts)
+- **Performance Benchmark Report (Markdown)**: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (macOS Apple M3 latency & throughput benchmarks with macOS platform analysis)
 
 ---
 
@@ -149,16 +149,16 @@ See [docs/API.md](docs/API.md) for complete documentation of every macro and fun
 
 ## Benchmarks
 
-Run the zero-dependency C benchmark suite and regenerate the standalone HTML report:
+Run the zero-dependency C benchmark suite and regenerate the Markdown report:
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target zlog_bench
 ./build/zlog_bench --json build/bench_results.json
-python3 benchmarks/generate_report.py --input build/bench_results.json --output docs/benchmarks.html
+python3 benchmarks/generate_report.py --input build/bench_results.json --output docs/BENCHMARKS.md
 ```
 
-See [docs/benchmarks.html](docs/benchmarks.html) for full macOS benchmark results, latency percentiles, multi-threaded scaling, and stdio comparisons.
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full macOS benchmark results, latency percentiles, multi-threaded scaling, stdio comparisons, and macOS platform analysis.
 
 ---
 
