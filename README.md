@@ -55,7 +55,6 @@ To include `ZLOG_DEBUG_LOG_MSG` entries, compile with `-DDEBUG`.
 ## Documentation
 
 - **API Reference (Markdown)**: [docs/API.md](docs/API.md)
-- **API Documentation Page (HTML)**: [docs/index.html](docs/index.html) (standalone, zero-dependency HTML page ready for local viewing or GitHub Pages)
 - **Performance Benchmark Report (Markdown)**: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (macOS Apple M3 and Linux x86_64 latency & throughput benchmarks with platform analysis)
 
 ---

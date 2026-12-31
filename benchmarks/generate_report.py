@@ -514,7 +514,7 @@ Measures explicit `zlog_flush_buffer()` calls after filling the ring with **{fmt
 
 Empirical latency and throughput measurements for **zlog** on **{sysinfo['cpu']}** ({sysinfo['os']}), {runs_label}. Every benchmark records aggregate throughput (`ops/sec` and `MB/sec`) and per-call latency percentiles (`mean`, `p50`, `p95`, `p99`, `p99.9`) using high-resolution monotonic timers (`mach_absolute_time()` on macOS, `CLOCK_MONOTONIC` on Linux/POSIX).
 
-> See also: [API Reference (Markdown)](API.md) · [API Documentation (HTML)](index.html)
+> See also: [API Reference (Markdown)](API.md)
 
 ---
 
