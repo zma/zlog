@@ -56,6 +56,7 @@ To include `ZLOG_DEBUG_LOG_MSG` entries, compile with `-DDEBUG`.
 
 - **API Reference (Markdown)**: [docs/API.md](docs/API.md)
 - **API Documentation Page (HTML)**: [docs/index.html](docs/index.html) (standalone, zero-dependency HTML page ready for local viewing or GitHub Pages)
+- **Performance Benchmark Report (HTML)**: [docs/benchmarks.html](docs/benchmarks.html) (macOS Apple M3 latency & throughput benchmarks with charts)
 
 ---
 
@@ -100,6 +101,7 @@ target_link_libraries(my_app PRIVATE zlog::zlog)
 | `BUILD_SHARED_LIBS` | `OFF` | Build a shared library instead of a static library |
 | `ZLOG_BUILD_EXAMPLES` | `ON` (top-level) | Build the `zlog_example` executable |
 | `ZLOG_BUILD_TESTS` | `ON` (top-level) | Build and register the CTest unit test suite |
+| `ZLOG_BUILD_BENCHMARKS` | `ON` (top-level) | Build the `zlog_bench` performance benchmark executable |
 | `ZLOG_INSTALL` | `ON` (top-level) | Generate CMake install targets and `zlog.pc` |
 | `ZLOG_ENABLE_DEBUG` | `OFF` | Enable `DEBUG` log messages (`-DDEBUG`) |
 | `ZLOG_DISABLE_LOG` | `OFF` | Compile out all logging calls (`-DZLOG_DISABLE_LOG=1`) |
@@ -115,6 +117,7 @@ make          # Build example in INFO mode (discards DEBUG messages)
 make debug    # Build example in DEBUG mode (includes INFO and DEBUG)
 make run      # Build and run example
 make test     # Build and run unit tests
+make bench    # Build and run performance benchmark suite (-O3)
 make clean    # Remove build artifacts
 ```
 
@@ -141,6 +144,21 @@ All compile-time parameters are defined in [`zlog-config.h`](zlog-config.h) with
 - `ZLOG_DISABLE_LOG` (disabled by default)
 
 See [docs/API.md](docs/API.md) for complete documentation of every macro and function.
+
+---
+
+## Benchmarks
+
+Run the zero-dependency C benchmark suite and regenerate the standalone HTML report:
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target zlog_bench
+./build/zlog_bench --json build/bench_results.json
+python3 benchmarks/generate_report.py --input build/bench_results.json --output docs/benchmarks.html
+```
+
+See [docs/benchmarks.html](docs/benchmarks.html) for full macOS benchmark results, latency percentiles, multi-threaded scaling, and stdio comparisons.
 
 ---
 
